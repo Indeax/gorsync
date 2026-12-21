@@ -1,6 +1,7 @@
 package sender
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -178,6 +179,19 @@ func (s *scopedWalker) walkFn(path string, d fs.DirEntry, err error) error {
 			return filepath.SkipDir // skip the excluded directory
 		}
 		return nil // skip the excluded file, but keep walking
+	}
+
+	// A name the receiving rsync cannot take (MAXPATHLEN: 1024 on FreeBSD
+	// and macOS) makes it abort the whole transfer ("buffer overflow:
+	// recv_file_entry"). Windows allows much longer paths, so the entry is
+	// skipped (a directory, with everything below it) and counted as an I/O
+	// error: the transfer ends as partial (23) instead of failing.
+	if len(name) >= MaxNameLen {
+		s.ioError(nameTooLongError{name})
+		if info.Mode().IsDir() {
+			return filepath.SkipDir
+		}
+		return nil
 	}
 
 	s.fileList.Files = append(s.fileList.Files, file{
@@ -364,7 +378,10 @@ func (st *Transfer) SendFileList(localDir string, paths []string, excl *filterRu
 	ioErrors := int32(0)
 
 	ioError := func(err error) {
-		if os.IsNotExist(err) {
+		var long nameTooLongError
+		if errors.As(err, &long) {
+			st.Logger.Printf("%v", err)
+		} else if os.IsNotExist(err) {
 			st.Logger.Printf("file vanished: %v", err)
 		} else {
 			st.Logger.Printf("lstat: %v", err)
@@ -459,4 +476,18 @@ func (st *Transfer) SendFileList(localDir string, paths []string, excl *filterRu
 	}
 
 	return &fileList, nil
+}
+
+// MaxNameLen: names in the file list must be shorter than this (MAXPATHLEN
+// of the receiving rsync where it is smallest: FreeBSD, macOS).
+const MaxNameLen = 1024
+
+type nameTooLongError struct{ name string }
+
+func (e nameTooLongError) Error() string {
+	n := e.name
+	if len(n) > 160 {
+		n = n[:160] + "…"
+	}
+	return fmt.Sprintf("name too long for the receiver (%d bytes, at most %d), skipped: %s", len(e.name), MaxNameLen-1, n)
 }
